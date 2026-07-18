@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import VirtualCalculator from './VirtualCalculator';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
 
 // EXPLICIT 60-DAY CIVIL ENGINEERING COMPLETE TRACKING MATRIX
 const civilScheduleData = [
@@ -416,7 +417,10 @@ const normalizeUser = (user, index) => ({
   username: user?.username || `student${index + 1}`,
   password: user?.password || '',
   name: user?.name || user?.username || `Student ${index + 1}`,
-  progress: normalizeProgress(user?.progress)
+  progress: normalizeProgress(user?.progress),
+  journeyStarted: Boolean(user?.journeyStarted),
+  startDate: user?.startDate || '',
+  selectedDay: normalizeProgress(user?.selectedDay || user?.progress)
 });
 
 export default function App() {
@@ -480,13 +484,43 @@ export default function App() {
   const [focusTimerVisible, setFocusTimerVisible] = useState(false);
   const [timerMinutes, setTimerMinutes] = useState(25);
 
-  const persistAccounts = (nextAccounts) => {
+  const persistAccounts = async (nextAccounts) => {
     if (typeof window === 'undefined') return;
 
     try {
       const normalizedAccounts = nextAccounts.map((account, index) => normalizeUser(account, index));
       window.localStorage.setItem('gate_tracker_users', JSON.stringify(normalizedAccounts));
       window.localStorage.setItem('gateTrackerAccounts', JSON.stringify(normalizedAccounts));
+
+      // ONLY Sync to cloud if Supabase is connected AND a user is actually logged in
+      if (isSupabaseConfigured && supabase && currentUser) {
+        const activeAccount = normalizedAccounts.find(acc => acc.username === currentUser);
+        
+        if (activeAccount) {
+          const { error } = await supabase.from('users').upsert(
+            {
+              username: activeAccount.username,
+              password: activeAccount.password,
+              name: activeAccount.name,
+              progress: activeAccount.progress,
+              journey_started: Boolean(activeAccount.journeyStarted),
+              start_date: activeAccount.startDate || null,
+              selected_day: activeAccount.selectedDay || 1,
+              day_logs: activeAccount.dayLogs || {} // Saves logs cleanly as a native JSON structure
+            },
+            { onConflict: 'username' }
+          );
+
+          if (error) {
+            console.error('Supabase cloud sync failed:', error);
+          }
+        }
+      }
+
+        if (error) {
+          console.error('Unable to sync accounts with Supabase:', error);
+        }
+      }
     } catch (error) {
       console.error('Unable to save accounts:', error);
     }
@@ -502,8 +536,8 @@ export default function App() {
     try {
       const savedUsers = window.localStorage.getItem('gate_tracker_users');
       let resolvedAccounts = [
-        { username: 'student1', password: 'password123', name: 'Student One', progress: 12 },
-        { username: 'student2', password: 'password456', name: 'Student Two', progress: 42 }
+        { username: 'student1', password: 'password123', name: 'Student One', progress: 12, journeyStarted: false, startDate: '', selectedDay: 1 },
+        { username: 'student2', password: 'password456', name: 'Student Two', progress: 42, journeyStarted: false, startDate: '', selectedDay: 1 }
       ];
 
       if (savedUsers) {
@@ -529,22 +563,31 @@ export default function App() {
         const parsedSession = JSON.parse(savedSession);
 
         if (parsedSession?.currentUser) {
+          const storedAccount = resolvedAccounts.find(account => account.username === parsedSession.currentUser);
           setCurrentUser(parsedSession.currentUser);
-          setSelectedDay(parsedSession.selectedDay || 1);
-          setStartDate(parsedSession.startDate || '');
-          setJourneyStarted(Boolean(parsedSession.journeyStarted));
+          
+          const targetDay = normalizeProgress(storedAccount?.selectedDay || parsedSession.selectedDay || 1);
+          setSelectedDay(targetDay);
+          setStartDate(storedAccount?.startDate || '');
+          setJourneyStarted(Boolean(storedAccount?.journeyStarted));
+          
+          if (storedAccount?.dayLogs?.[targetDay]) {
+            setLogs(storedAccount.dayLogs[targetDay]);
+          } else {
+            setLogs(defaultDayLogs);
+          }
+
           setHasPersistentSession(true);
-          setScreen(parsedSession.screen === 'admin' ? 'admin' : 'dashboard');
-        } else {
-          window.localStorage.removeItem('gateTrackerSession');
+          setScreen('dashboard');
         }
       }
+      setSessionReady(true);
     } catch (error) {
-      console.error('Unable to load saved progress:', error);
-    } finally {
+      console.error('Application hydration failed:', error);
       setSessionReady(true);
     }
   }, []);
+        
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -647,12 +690,17 @@ export default function App() {
       username: newUsername,
       password: newPassword,
       name: newName,
-      progress: 1
+      progress: 1,
+      journeyStarted: false,
+      startDate: '',
+      selectedDay: 1
     };
 
-    const updatedUsers = [...users, newUser];
-    setUsers(updatedUsers);
-    persistAccounts(updatedUsers);
+    setUsers(prev => {
+      const updatedUsers = [...prev, newUser];
+      persistAccounts(updatedUsers);
+      return updatedUsers;
+    });
     alert('Registration successful! You can now log in.');
   };
 
@@ -688,10 +736,24 @@ export default function App() {
     } else {
       const match = accounts.find(acc => acc.username.toLowerCase() === normalizedUsername.toLowerCase() && acc.password === normalizedPassword);
       if (match) {
+        const nextSelectedDay = normalizeProgress(match.selectedDay || match.progress || 1);
         setCurrentUser(match.username);
-        setSelectedDay(normalizeProgress(match.progress));
+        setSelectedDay(nextSelectedDay);
+        setStartDate(match.startDate || '');
+        setJourneyStarted(Boolean(match.journeyStarted));
         setHasPersistentSession(true);
         setScreen('dashboard');
+        setAccounts(prev => {
+          const nextAccounts = prev.map(acc => acc.username === match.username ? {
+            ...acc,
+            progress: normalizeProgress(acc.progress),
+            selectedDay: nextSelectedDay,
+            journeyStarted: Boolean(acc.journeyStarted),
+            startDate: acc.startDate || ''
+          } : acc);
+          persistAccounts(nextAccounts);
+          return nextAccounts;
+        });
       } else {
         setAuthNotification('Invalid username or password credentials.');
       }
@@ -718,7 +780,7 @@ export default function App() {
     }
 
     setAccounts(prev => {
-      const nextAccounts = [...prev, { username: trimmedUsername, password: trimmedPassword, name: trimmedUsername, progress: 1 }];
+      const nextAccounts = [...prev, { username: trimmedUsername, password: trimmedPassword, name: trimmedUsername, progress: 1, journeyStarted: false, startDate: '', selectedDay: 1 }];
       persistAccounts(nextAccounts);
       return nextAccounts;
     });
@@ -1201,14 +1263,25 @@ export default function App() {
             <form onSubmit={(e) => { e.preventDefault(); executeAuthentication(); }}>
               <div className="form-group-block">
                 <span className="label-text-style">Username</span>
-                <input
-                  type="text"
+                <select
                   value={usernameInput}
-                  onChange={(e) => setUsernameInput(e.target.value)}
-                  onInput={(e) => setUsernameInput(e.target.value)}
+                  onChange={(e) => {
+                    const selectedUsername = e.target.value;
+                    setUsernameInput(selectedUsername);
+                    const selectedAccount = accounts.find(acc => acc.username.toLowerCase() === selectedUsername.toLowerCase());
+                    if (selectedAccount) {
+                      setPasswordInput(selectedAccount.password || '');
+                    } else {
+                      setPasswordInput('');
+                    }
+                  }}
                   className="clean-input-field"
-                  placeholder="Enter username"
-                />
+                >
+                  <option value="">Select saved student</option>
+                  {accounts.map(account => (
+                    <option key={account.username} value={account.username}>{account.username}</option>
+                  ))}
+                </select>
               </div>
 
               <div className="form-group-block">
@@ -1265,7 +1338,19 @@ export default function App() {
                     <h3 style={{ fontSize: '1.3rem', fontWeight: '800', margin: '0 0 0.5rem 0' }}>Initialize Study Schedule</h3>
                     <p style={{ color: '#94a3b8', fontSize: '0.88rem', marginBottom: '1.5rem' }}>Select your baseline alignment calendar date to immediately launch the full 60-day tracking split.</p>
                     <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="clean-input-field" style={{ maxWidth: '260px', display: 'block', margin: '0 auto 1.25rem auto', textAlign: 'center' }} /><br />
-                    <button onClick={() => { if(startDate) { setJourneyStarted(true); } else { setAuthNotification('Please pick a valid start calendar index.'); } }} className="action-button-core" style={{ maxWidth: '300px' }}>
+                    <button onClick={() => {
+                      if (startDate) {
+                        setJourneyStarted(true);
+                        setSelectedDay(1);
+                        setAccounts(prev => {
+                          const nextAccounts = prev.map(acc => acc.username === currentUser ? { ...acc, journeyStarted: true, startDate, selectedDay: 1 } : acc);
+                          persistAccounts(nextAccounts);
+                          return nextAccounts;
+                        });
+                      } else {
+                        setAuthNotification('Please pick a valid start calendar index.');
+                      }
+                    }} className="action-button-core" style={{ maxWidth: '300px' }}>
                       🚀 Start Journey Instantly
                     </button>
                   </div>
